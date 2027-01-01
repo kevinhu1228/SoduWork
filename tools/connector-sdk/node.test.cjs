@@ -26,6 +26,13 @@ after(() => fs.rmSync(dir, { recursive: true, force: true }));
 test('the two independent components keep their contents and versions in a reproducible kit', () => {
   py(path.join(__dirname, 'build.py'), 'second.zip');
   assert.deepEqual(fs.readFileSync(path.join(dir, 'first.zip')), fs.readFileSync(path.join(dir, 'second.zip')));
+  for (const guide of ['README.md', 'README.zh-CN.md']) {
+    const quickStart = load(guide).toString();
+    assert.match(quickStart, /node connector-sdk\/example\.cjs/);
+    for (const [, file] of quickStart.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
+      assert.ok(!file.startsWith('../') && fs.statSync(path.join(root, file)).isFile(), file);
+    }
+  }
   for (const [folder, version] of Object.entries(JSON.parse(load('versions.json')))) {
     assert.equal(JSON.parse(load(folder + '/package.json')).version, version);
     assert.ok(require(path.join(root, folder)).connect);
@@ -38,6 +45,132 @@ test('the two independent components keep their contents and versions in a repro
   const output = execFileSync(process.execPath, ['--no-global-search-paths', 'connector-sdk/example.cjs'],
     { cwd: root, encoding: 'utf8', timeout: 15000 });
   assert.equal(JSON.parse(output).verification, 'configuration');
+  assert.deepEqual(JSON.parse(output).missing, [{ key: 'MYSQL_PASSWORD', secret: true }]);
+});
+
+test('offline field descriptions match each packaged database and the source checkout', () => {
+  const checkout = require('./index.cjs');
+  const databases = kit.drivers().filter(row => row.writes !== 'none');
+  assert.equal(databases.length, 7);
+  for (const { driver, fields } of databases) {
+    const schema = kit.describeConnection(driver);
+    assert.deepEqual(checkout.describeConnection(driver), schema);
+    assert.equal(schema.driver, driver);
+    assert.deepEqual(schema.fields.map(f => f.key), fields);
+    const manifest = JSON.parse(load('connector-runtime/soduwork_connector/providers/' + driver + '.json'));
+    const required = manifest.fields.filter(f => f.required).map(f => f.key);
+    assert.deepEqual(kit.validateConfig(driver, {}), { ok: false, missing: required, invalid: [] });
+    for (const [i, field] of schema.fields.entries()) {
+      const source = manifest.fields[i];
+      assert.equal(field.secret, source.secret);
+      assert.equal(field.required, source.required);
+      assert.equal(field.pattern, source.pattern);
+      assert.equal(field.default, source.secret ? undefined : source.default);
+      assert.equal(field.type, source.pattern === '^(true|false)$' ? 'boolean' : 'string');
+      assert.equal('label' in field || 'example' in field, false);
+    }
+    schema.fields[0].required = false;
+    schema.fields.pop();
+    assert.deepEqual(kit.describeConnection(driver), checkout.describeConnection(driver));
+  }
+});
+
+test('a planner can inspect a database without a connection, interpreter or child process', () => {
+  const script = `
+    const kit = require('.');
+    const first = kit.describeTools('mysql');
+    first[0].inputSchema.type = 'mutated';
+    first.pop();
+    process.stdout.write(JSON.stringify(kit.describeTools('mysql')));
+  `;
+  const result = execFileSync(process.execPath, ['--permission', '--allow-fs-read=' + root, '-e', script],
+    { cwd: root, env: { SystemRoot: process.env.SystemRoot }, encoding: 'utf8' });
+  const tools = JSON.parse(result);
+  assert.equal(tools.length, 5);
+  assert.equal(tools[0].inputSchema.type, 'object');
+  for (const driver of ['mcp.http/1', 'rest.http/1', '__proto__', null, { toString() { throw Error(); } }])
+    assert.throws(() => kit.describeTools(driver), { code: 'INVALID_REQUEST' });
+});
+
+test('only missing fields are requested, with no connectivity check or credential round trip', async () => {
+  const draft = Object.freeze({ MYSQL_HOST: 'db.invalid', MYSQL_PORT: '', MYSQL_DATABASE: 'shop', MYSQL_USER: 'app' });
+  assert.deepEqual(kit.validateConfig('mysql', draft), { ok: false, missing: ['MYSQL_PASSWORD'], invalid: [] });
+  const mongo = { MONGO_HOST: 'db.invalid', MONGO_DATABASE: 'shop' };
+  const examples = {
+    mysql: { ...draft, MYSQL_PASSWORD: ' do not trim ' },
+    postgres: { PG_HOST: '::1', PG_DATABASE: 'sales', PG_USER: 'reader', PG_PASSWORD: 'test' },
+    sqlite: { SQLITE_PATH: '/not/opened.sqlite' },
+    clickhouse: { CH_URL: 'https://db.invalid', CH_DATABASE: 'sample' },
+    mongodb: { ...mongo, MONGO_SRV: 'true' },
+    elasticsearch: { ES_URL: 'https://db.invalid:9200', ES_API_KEY: 'sample' },
+    redis: { REDIS_HOST: 'cache.invalid', REDIS_PASSWORD: 'sample' },
+  };
+  for (const [provider, env] of Object.entries(examples)) {
+    assert.deepEqual(kit.validateConfig(provider, env), { ok: true, missing: [], invalid: [] });
+    // The packaged worker performs its own independent local validation.
+    const db = kit.connect({ provider, env }, path.isAbsolute(python) ? { python } : {});
+    try {
+      const plan = kit.describeTools(provider);
+      assert.deepEqual(plan, require('./index.cjs').describeTools(provider));
+      const tools = await db.listTools();
+      assert.ok(tools.length);
+      assert.deepEqual(plan, tools.map(({ name, inputSchema, annotations, execution }, i) => ({
+        name, description: plan[i].description, inputSchema, annotations, modes: execution.modes,
+        ...(execution.operations && { operationModes: Object.fromEntries(
+          Object.entries(execution.operations).map(([op, detail]) => [op, detail.modes])) }),
+      })));
+      assert.ok(tools.every((tool, index) => plan[index].description && tool.description.startsWith(plan[index].description)));
+      tools[0].inputSchema.type = 'mutated';
+      assert.equal((await db.listTools())[0].inputSchema.type, 'object');
+    }
+    finally { await db.close(); }
+  }
+  for (const [driver, env, key] of [
+    ['mongodb', { ...mongo, MONGO_USER: 'app' }, 'MONGO_PASSWORD'],
+    ['mongodb', { ...mongo, MONGO_PASSWORD: 'sample' }, 'MONGO_USER'],
+    ['redis', { REDIS_HOST: 'cache.invalid', REDIS_USER: 'app' }, 'REDIS_PASSWORD'],
+    ['elasticsearch', { ES_URL: 'https://db.invalid', ES_PASSWORD: 'sample' }, 'ES_USERNAME'],
+  ]) assert.deepEqual(kit.validateConfig(driver, env), { ok: false, missing: [key], invalid: [] });
+  for (const [driver, env, key] of [
+    ['mysql', { ...examples.mysql, MYSQL_PORT: '65536' }, 'MYSQL_PORT'],
+    ['clickhouse', { ...examples.clickhouse, CH_URL: 'https://db.invalid:0' }, 'CH_URL'],
+    ['sqlite', { SQLITE_PATH: 'relative.sqlite' }, 'SQLITE_PATH'],
+    ['mongodb', { ...mongo, MONGO_HOST: 'localhost', MONGO_SRV: 'true' }, 'MONGO_HOST'],
+    ['redis', { ...examples.redis, REDIS_DB: '16' }, 'REDIS_DB'],
+    ['redis', { ...examples.redis, REDIS_TLS: false }, 'REDIS_TLS'],
+    ['postgres', { ...examples.postgres, PG_PASSWORD: 'x'.repeat(16385) }, 'PG_PASSWORD'],
+  ]) assert.deepEqual(kit.validateConfig(driver, env), { ok: false, missing: [], invalid: [{ field: key, code: 'INVALID_VALUE' }] });
+  for (const [driver, env, keys] of [
+    ['mongodb', { ...examples.mongodb, MONGO_PORT: '28123' }, ['MONGO_SRV', 'MONGO_PORT']],
+    ['postgres', { ...examples.postgres, LOCAL_TLS: 'true', DISABLE_TLS: 'true' }, ['LOCAL_TLS', 'DISABLE_TLS']],
+    ['elasticsearch', { ...examples.elasticsearch, ES_PASSWORD: 'sample' }, ['ES_API_KEY', 'ES_PASSWORD']],
+  ]) assert.deepEqual(kit.validateConfig(driver, env), {
+    ok: false, missing: [], invalid: keys.map(field => ({ field, code: 'CONFLICT' })),
+  });
+});
+
+test('offline diagnostics neither invoke user code nor echo unknown names or sensitive inputs', () => {
+  const secret = randomBytes(24).toString('hex');
+  let invoked = false;
+  function trap() { invoked = true; throw Error(secret); }
+  const draft = { REDIS_HOST: 'db.invalid', [secret]: secret, get REDIS_USER() { return trap(); },
+    REDIS_PASSWORD: secret + '\n', ALLOW_WRITES: 'true' };
+  assert.deepEqual(kit.validateConfig('redis', draft), {
+    ok: false, missing: [], invalid: [{ field: null, code: 'UNKNOWN_FIELD' },
+      { field: 'REDIS_USER', code: 'INVALID_VALUE' }, { field: 'REDIS_PASSWORD', code: 'INVALID_VALUE' }],
+  });
+  for (const driver of ['rest.http/1', 'mcp.http/1', '__proto__', secret, { toString: trap }]) {
+    assert.throws(() => kit.describeConnection(driver), { code: 'INVALID_REQUEST' });
+    assert.throws(() => kit.validateConfig(driver, {}), { code: 'INVALID_REQUEST' });
+  }
+  for (const input of [null, [], secret, new Proxy({}, { getPrototypeOf: trap, ownKeys: trap })]) {
+    assert.throws(() => kit.validateConfig('sqlite', input), error => {
+      assert.equal(error.code, 'INVALID_REQUEST');
+      assert.ok(!error.stack.includes(secret));
+      return true;
+    });
+  }
+  assert.equal(invoked, false);
 });
 
 test('all nine driver profiles agree with their runtime and keep account data private', async () => {

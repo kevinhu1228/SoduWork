@@ -42,6 +42,33 @@ function fixture(t) {
 const update = { operation: 'update', table: 'orders', where: { id: 42 }, values: { status: '已发货' } };
 const read = db => db.call('read_rows', { table: 'orders', where: { id: 42 }, columns: ['status'] });
 
+test('tool discovery shares one successful validation per connection and retries failures', integration, async t => {
+  const dir = temporary(t);
+  for (const name of ['index.cjs', 'drivers.json']) fs.copyFileSync(path.join(kit, name), path.join(dir, name));
+  // The fixture records worker launches only, never its request.
+  fs.writeFileSync(path.join(dir, 'worker.py'), [
+    'from pathlib import Path',
+    'import json, sys',
+    'sys.stdin.buffer.read()',
+    'counter = Path("launches")',
+    'run = int(counter.read_text()) + 1 if counter.exists() else 1',
+    'counter.write_text(str(run))',
+    'print(json.dumps({"ok": False, "code": "FAILED"} if run == 1 else {"ok": True, "value": [{"run": run}]}))',
+  ].join('\n'));
+  const open = () => require(path.join(dir, 'index.cjs')).connect(settings('unused'), options);
+  const first = open(), second = open();
+  try {
+    await assert.rejects(first.listTools(), { code: 'FAILED' });
+    const [a, b] = await Promise.all([first.listTools(), first.listTools()]);
+    a[0].run = 0;
+    assert.equal(b[0].run, 2);
+    assert.equal((await first.listTools())[0].run, 2);
+    assert.equal((await second.listTools())[0].run, 3);
+    await first.close();
+    await assert.rejects(first.listTools(), { code: 'CLOSED' });
+  } finally { await Promise.all([first.close(), second.close()]); }
+});
+
 test('server config is strict and tool inputs cannot silently change during JSON encoding', async () => {
   const config = settings('unused');
   for (const invalid of [{ ...config, confirmed: true }, { ...config, _databaseApproved: true },
@@ -158,6 +185,36 @@ test('application owns save and cancellation and exposes only a business functio
   assert.equal(await tracking.label(), 'Order 42 • shipped');
 });
 
+test('query preflight is local, scoped and separate from a caller transaction', integration, async t => {
+  const missing = path.join(temporary(t), 'never-opened.db');
+  const sql = 'SELECT id FROM private_marker WHERE id = ?';
+  for (const config of [
+    settings(missing),
+    { provider: 'mysql', env: { MYSQL_HOST: 'db.invalid', MYSQL_DATABASE: 'shop', MYSQL_USER: 'a', MYSQL_PASSWORD: 'fixture' } },
+    { provider: 'postgres', env: { PG_HOST: 'db.invalid', PG_DATABASE: 'shop', PG_USER: 'a', PG_PASSWORD: 'fixture' } },
+  ]) {
+    const db = connect(config, options);
+    const args = { sql, params: ['private_value'] };
+    const result = db.validateQuery(args);
+    args.params.length = 0;
+    const dialect = db.driver;
+    assert.deepEqual(await result, { ok: true, dialect, connectivityTested: false,
+      verificationScope: dialect === 'sqlite' ? 'parameters' : 'compiled' });
+    await assert.rejects(db.validateQuery(args), e => e.code === 'INVALID_REQUEST' && !/private_/.test(e.stack));
+    await db.close();
+    await assert.rejects(db.validateQuery(args), { code: 'CLOSED' });
+  }
+  assert.equal(fs.existsSync(missing), false);
+  const db = connect(fixture(t), options);
+  t.after(() => db.close());
+  const tx = await db.begin();
+  await tx.call('database_change', update);
+  await assert.rejects(db.validateQuery({ sql }), { code: 'INVALID_REQUEST' });
+  assert.deepEqual((await read(tx)).rows, [['已发货']]);
+  await tx.rollback();
+  assert.deepEqual((await read(db)).rows, [['pending']]);
+});
+
 test('SQL input errors stay distinct from failures after dispatch', integration, async t => {
   const db = connect(fixture(t), options);
   t.after(() => db.close());
@@ -183,7 +240,7 @@ test('explicit single-change commits support insert, update and delete', integra
   const tools = await db.listTools();
   assert.ok(tools.some(tool => tool.name === 'read_rows'));
   const sqlTool = tools.find(tool => tool.name === 'query_sql').execution;
-  assert.deepEqual(sqlTool.modes, ['call']);
+  assert.deepEqual(sqlTool.modes, ['call', 'transaction']);
   assert.equal(sqlTool.query.grammar, 'sqlite-select');
   assert.equal(sqlTool.query.placeholder, '?');
   assert.deepEqual(tools.find(tool => tool.name === 'read_rows').execution.modes, ['call', 'transaction']);
@@ -243,10 +300,16 @@ test('a caller can read pending changes in order and choose commit or rollback',
     try {
       const request = { ...update, values: { status: 'packed' } };
       const insert = tx.call('database_change', { operation: 'insert', table: 'orders', values: { status: 'new' } });
+      const query = { sql: 'SELECT status FROM orders WHERE id >= ? ORDER BY id', params: [42] };
+      const before = tx.call('query_sql', query);
       const change = tx.call('database_change', request);
       const own = read(tx);
+      const after = tx.call('query_sql', query);
       request.values.status = 'changed after dispatch';
-      const [added, staged, rows] = await Promise.all([insert, change, own]);
+      query.params[0] = 43;
+      const [added, first, staged, rows, last] = await Promise.all([insert, before, change, own, after]);
+      assert.deepEqual(first.rows, [['pending'], ['new']]);
+      assert.deepEqual(last.rows, [['packed'], ['new']]);
       for (const result of [added, staged]) {
         assert.equal(result.pending, true);
         assert.equal(Object.hasOwn(result, 'completed'), false);
@@ -260,6 +323,27 @@ test('a caller can read pending changes in order and choose commit or rollback',
     } finally { await tx.rollback(); }
     const result = await db.call('read_rows', { table: 'orders', columns: ['status'], order_by: 'id' });
     assert.deepEqual(result.rows, end === 'commit' ? [['packed'], ['new']] : [['pending']]);
+  }
+});
+
+test('failed pending SQL aborts a queued commit without exposing query details', integration, async t => {
+  const db = connect(fixture(t), options);
+  t.after(() => db.close());
+  for (const [sql, params, code] of [
+    ['SELECT status FROM orders WHERE id = ?', [42, 'private_marker'], 'INVALID_REQUEST'],
+    ['SELECT status FROM missing_private_marker', [], 'FAILED'],
+  ]) {
+    const tx = await db.begin();
+    await tx.call('database_change', update);
+    await Promise.all([
+      assert.rejects(tx.call('query_sql', { sql, params }), error => {
+        assert.equal(error.code, code);
+        assert.doesNotMatch(error.stack, /private_marker/);
+        return true;
+      }),
+      assert.rejects(tx.commit(), { code: 'INVALID_REQUEST' }),
+    ]);
+    assert.deepEqual((await read(db)).rows, [['pending']]);
   }
 });
 
